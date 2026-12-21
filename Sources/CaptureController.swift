@@ -78,7 +78,7 @@ final class CaptureController: NSObject {
         if isSettled { onSettled?() }
     }
 
-    static var recordingsFolder: URL {
+    nonisolated static var recordingsFolder: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/Showndy", isDirectory: true)
     }
 
@@ -258,9 +258,18 @@ final class CaptureController: NSObject {
         }
     }
 
-    static func ensureFolder() throws {
-        try FileManager.default.createDirectory(at: recordingsFolder, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+    static func ensureFolder(at folder: URL = recordingsFolder) throws {
+        let files = FileManager.default
+        if !files.fileExists(atPath: folder.path) {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+        }
+        let attributes = try files.attributesOfItem(atPath: folder.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+              (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else {
+            throw CaptureProblem(message: "Showndy needs a private folder that you own. In Finder, check Sharing & Permissions for \(folder.path). Use a folder with access limited to your account, not a symbolic link.")
+        }
     }
 
     private func stop() {
@@ -361,6 +370,12 @@ final class CaptureController: NSObject {
         guard !cancelRequested else { resetCancelled(discarding: url); return }
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber, size.intValue > 0 else {
             report(CaptureProblem(message: "The video was not saved. Check available disk space in \(Self.recordingsFolder.path) and try recording again."))
+            return
+        }
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            report(CaptureProblem(message: "Could not restrict access to the saved video. Check its permissions in Finder before sharing.\n\(url.path)"))
             return
         }
         let copied = delivery.publish(video: url, microphone: mic)
