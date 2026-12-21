@@ -1,0 +1,259 @@
+name: Build, test, and release
+
+on:
+  push:
+    branches: ['**'] # Branch pushes only: creating a release tag cannot loop.
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Never queue different pushes in one concurrency group: GitHub replaces an
+  # older pending run even with cancel-in-progress:false. Every push must build.
+  group: showndy-${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.deleted != true
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build-number: ${{ steps.version.outputs.build-number }}
+      artifact: ${{ steps.version.outputs.artifact }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the exact event commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0; verified against official tag
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+
+      - name: Set one version for the app, tag, and assets
+        id: version
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]]
+          version="1.2.$((GITHUB_RUN_NUMBER - 1))"
+          {
+            echo "VERSION=$version"
+            echo "BUILD_NUMBER=$GITHUB_RUN_NUMBER"
+          } >> "$GITHUB_ENV"
+          {
+            echo "version=$version"
+            echo "build-number=$GITHUB_RUN_NUMBER"
+            echo "artifact=Showndy-$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select an installed Xcode with Swift 6.2 or newer
+        run: |
+          set -euo pipefail
+          selected=''
+          best=0
+          for developer in /Applications/Xcode*.app/Contents/Developer; do
+            [[ -d "$developer" ]] || continue
+            version="$(DEVELOPER_DIR="$developer" xcrun swiftc --version | sed -nE 's/.*Apple Swift version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+            [[ -n "$version" ]] || continue
+            read -r major minor <<< "$version"
+            score=$((major * 100 + minor))
+            if (( score >= 602 && score > best )); then
+              best="$score"
+              selected="$developer"
+            fi
+          done
+          [[ -n "$selected" ]] || { echo 'No installed Xcode has Swift 6.2+.' >&2; exit 1; }
+          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$selected" xcrun swiftc --version
+
+      - name: Install synthetic test fixture support
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+
+      - name: Build universal macOS 15+ app
+        run: bash ./build.sh
+
+      - name: Run offline tests
+        run: bash ./Tests/run.sh
+
+      - name: Package and verify signed ZIP
+        run: bash ./scripts/package-release.sh
+
+      - name: Upload downloadable ZIP and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2; verified against official tag
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: |
+            dist/Showndy-${{ steps.version.outputs.version }}-universal.zip
+            dist/Showndy-${{ steps.version.outputs.version }}-universal.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: false
+
+  release:
+    name: Publish a release or branch prerelease
+    needs: build
+    if: github.event_name == 'push' && github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # This job never checks out or executes repository code. Its write token is
+    # passed only to gh; the downloaded artifacts are treated as opaque data.
+    steps:
+      - name: Download this run's verified release files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0; verified against official tag
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-files
+
+      - name: Create or safely resume the exact commit release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build-number }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]]
+          [[ "$VERSION" == "1.2.$((BUILD_NUMBER - 1))" ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          tag="v$VERSION"
+          flags=()
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            flags+=(--prerelease)
+          fi
+          asset="Showndy-$VERSION-universal.zip"
+          checksum="$asset.sha256"
+          cd release-files
+          [[ -f "$asset" && ! -L "$asset" && -f "$checksum" && ! -L "$checksum" ]]
+          # Compare exact expected checksum text: never follow arbitrary paths
+          # supplied by a downloaded checksum file in the privileged job.
+          [[ "$(cat "$checksum")" == "$(sha256sum "$asset")" ]]
+
+          # A same-name tag must already resolve to this exact GITHUB_SHA.
+          # Both lightweight and annotated tags are supported; tags never move.
+          verify_tag() {
+            local ref type sha depth
+            ref="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag")" || return 1
+            ref="$(jq -c --arg name "refs/tags/$tag" '[.[] | select(.ref == $name)]' <<< "$ref")" || return 1
+            local count
+            count="$(jq length <<< "$ref")" || return 1
+            [[ "$count" == 1 ]] || return 2
+            type="$(jq -r '.[0].object.type' <<< "$ref")" || return 1
+            sha="$(jq -r '.[0].object.sha' <<< "$ref")" || return 1
+            depth=0
+            while [[ "$type" == tag && "$depth" -lt 8 ]]; do
+              ref="$(gh api "repos/$GH_REPO/git/tags/$sha")" || return 1
+              type="$(jq -r '.object.type' <<< "$ref")" || return 1
+              sha="$(jq -r '.object.sha' <<< "$ref")" || return 1
+              depth=$((depth + 1))
+            done
+            [[ "$type" == commit && "$sha" == "$GITHUB_SHA" ]] || {
+              echo 'Refusing to reuse a tag for a different commit.' >&2; return 1;
+            }
+          }
+          tag_exists=false
+          if verify_tag; then
+            tag_exists=true
+          else
+            status=$?
+            [[ "$status" == 2 ]] || exit "$status"
+          fi
+
+          # Listing releases distinguishes an absent release from network/API
+          # failures, which must stop this job rather than masquerade as 404s.
+          find_release() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              | jq -sc --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | if length <= 1 then .[0] else error("duplicate releases") end'
+          }
+          release="$(find_release)"
+          cat > "$RUNNER_TEMP/showndy-release-notes.md" <<EOF
+          Showndy — Show it. Say it. Share it.
+
+          Version $VERSION (build $BUILD_NUMBER), for Apple silicon and Intel Macs running macOS 15 or newer.
+
+          Download $asset, unzip it, and drag Showndy.app into Applications. Launch it and press Option+V. Allow screen recording and microphone access when prompted. Press Option+V again to stop.
+
+          This build is ad-hoc signed and is not Apple notarized. Gatekeeper may block the first launch. If you trust this download, open System Settings → Privacy & Security and choose Open Anyway after attempting to open the app.
+
+          Verify the ZIP with the attached SHA-256 checksum before installing.
+
+          Made by DevOps Wizards — https://devops-wizards.eu/ — contact@devops-wizards.eu
+          Want a recording app like this? Get in touch.
+
+          Built from $GITHUB_SHA
+          EOF
+
+          if [[ "$release" == null ]]; then
+            # A draft prevents an incomplete upload from becoming public.
+            gh release create "$tag" "$asset" "$checksum" --draft "${flags[@]}" \
+              --target "$GITHUB_SHA" --title "Showndy $VERSION" \
+              --notes-file "$RUNNER_TEMP/showndy-release-notes.md"
+            # A draft can be listed with write access before its tag exists.
+            release="$(find_release)"
+            [[ "$(jq -r .draft <<< "$release")" == true ]]
+          else
+            if [[ "$(jq -r .draft <<< "$release")" == true ]]; then
+              [[ "$(jq -r .target_commitish <<< "$release")" == "$GITHUB_SHA" ]] || {
+                echo 'Existing draft targets another commit; refusing to modify it.' >&2; exit 1;
+              }
+            else
+              [[ "$tag_exists" == true ]] || { echo 'Existing release has no matching tag.' >&2; exit 1; }
+            fi
+          fi
+
+          # Reuse complete existing assets on a rerun, even if a fresh build's
+          # ZIP timestamps differ. Never clobber an asset or move a release tag.
+          existing="$RUNNER_TEMP/showndy-existing-assets"
+          mkdir -p "$existing"
+          for file in "$asset" "$checksum"; do
+            count="$(jq --arg name "$file" '[.assets[] | select(.name == $name)] | length' <<< "$release")"
+            [[ "$count" -le 1 ]]
+            if [[ "$count" == 1 ]]; then
+              id="$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .id' <<< "$release")"
+              [[ "$id" =~ ^[0-9]+$ ]]
+              gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "$existing/$file"
+            fi
+          done
+
+          if [[ "$(jq -r .draft <<< "$release")" == true ]]; then
+            if [[ ! -f "$existing/$asset" ]]; then
+              if [[ -f "$existing/$checksum" ]]; then
+                [[ "$(cat "$existing/$checksum")" == "$(sha256sum "$asset")" ]] || {
+                  echo 'Existing checksum belongs to a different ZIP; refusing replacement.' >&2; exit 1;
+                }
+              fi
+              gh release upload "$tag" "$asset"
+              cp "$asset" "$existing/$asset"
+            fi
+            if [[ ! -f "$existing/$checksum" ]]; then
+              (cd "$existing"; sha256sum "$asset" > "$checksum")
+              gh release upload "$tag" "$existing/$checksum"
+            fi
+          fi
+          [[ -f "$existing/$asset" && -f "$existing/$checksum" ]]
+          (cd "$existing"; [[ "$(cat "$checksum")" == "$(sha256sum "$asset")" ]])
+
+          # Check again immediately before publication in case a tag appeared
+          # while the draft was being prepared. No tag updates are ever issued.
+          if verify_tag; then :; else [[ "$?" == 2 ]]; fi
+          if [[ "$(jq -r .draft <<< "$release")" == true ]]; then
+            id="$(jq -r .id <<< "$release")"
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=legacy --silent
+          fi
+          verify_tag
+          gh release view "$tag" --json url --jq .url

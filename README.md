@@ -36,7 +36,7 @@ The menu lets you record the display under your pointer, the front window or a s
 
 ## Files and privacy
 
-- Clips stay in `~/Movies/Showndy/` until you remove them. Recording starts on request. There is no rolling buffer.
+- Clips stay in `~/Movies/Showndy/` until you remove them. Recording starts on request. There is no rolling buffer. Showndy creates a private folder for your account. If you already have a folder with that name, it must be a directory you own with permissions set to `700`.
 - The MP4 uses H.264 at up to 30 fps and 3840 × 2160. With the microphone on, the MP4 includes your voice. System audio is excluded.
 - Showndy also saves a matching M4A in the background by copying the AAC audio without re-encoding it. You can start another recording immediately. With the microphone off you get just the silent MP4.
 - Showndy does not transcribe speech. It copies a short English request and the MP4 path. Clipboard managers and Universal Clipboard may retain or sync that text.
@@ -57,7 +57,13 @@ Run `./Tests/run.sh` to check clipboard delivery, audio extraction, overlapping 
 
 ## Releases
 
-Each push to `main` runs the tests, builds the universal app and publishes a versioned [GitHub Release](https://github.com/Kifrip/showndy/releases) with the ZIP and its SHA-256 checksum. The [Actions tab](https://github.com/Kifrip/showndy/actions) shows the build logs and artifacts.
+Every branch push runs tests and builds a universal app. A successful push to `main` publishes a stable [GitHub Release](https://github.com/Kifrip/showndy/releases). Pushes to other branches publish prereleases. Pull requests and manual runs produce [build artifacts](https://github.com/Kifrip/showndy/actions) only.
+
+The workflow run number sets the build number. Build 1 is version 1.2.0, build 2 is 1.2.1, and so on. Version gaps are expected when a run does not publish. Each release includes a ZIP and SHA-256 checksum. To package a local build, run `./scripts/package-release.sh` after `./build.sh`.
+
+## Reuse
+
+This repository is public for inspection. No open-source license has been granted. Contact [DevOps Wizards](mailto:contact@devops-wizards.eu) about reuse or redistribution of the code or branding.
 
 ---
 

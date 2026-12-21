@@ -1,0 +1,14 @@
+/build/
+/dist/
+.DS_Store
+._*
+
+*.mp4
+*.m4a
+*.mov
+*.wav
+.env
+.env.*
+*.app/
+.build/
+*.xcuserstate
