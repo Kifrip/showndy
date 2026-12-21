@@ -12,7 +12,7 @@ VERSION="${VERSION:-1.2.$((BUILD_NUMBER - 1))}"
 }
 [[ "$(uname -s)" == Darwin ]] || { echo 'Building requires macOS.' >&2; exit 1; }
 for input in Resources/Info.plist Resources/Showndy.icns Resources/devops-wizards.svg; do
-  [[ -s "$input" && ! -L "$input" ]] || { echo "Missing regular input: $input" >&2; exit 1; }
+  [[ -f "$input" && -s "$input" && ! -L "$input" ]] || { echo "Missing regular input: $input" >&2; exit 1; }
 done
 shopt -s nullglob
 SOURCES=(Sources/*.swift)
@@ -67,7 +67,8 @@ codesign --force --sign - --timestamp=none "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 # Some macOS hosts immediately recreate this protected OS bookkeeping attribute
 # even after xattr -cr. It is not distributed (ditto --noextattr in packaging).
-[[ -z "$(xattr -r "$APP" | sed '/: com\.apple\.provenance$/d')" ]] || {
+ATTRIBUTES="$(xattr -r "$APP" | sed '/: com\.apple\.provenance$/d')"
+[[ -z "$ATTRIBUTES" ]] || {
   echo 'Unexpected app extended attributes.' >&2; exit 1;
 }
 

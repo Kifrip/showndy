@@ -19,17 +19,26 @@ trap 'rm -rf "$WORK"' EXIT
 ASSET="Showndy-$VERSION-universal.zip"
 
 verify_app() {
-  local app="$1"
-  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$VERSION" ]]
-  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" == "$BUILD_NUMBER" ]]
-  [[ -s "$app/Contents/Resources/Showndy.icns" && -s "$app/Contents/Resources/devops-wizards.svg" ]]
+  local app="$1" attributes
+  # Explicit returns also protect callers on macOS's older Bash 3.2, whose
+  # errexit behavior inside functions differs from current Bash versions.
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$VERSION" ]] || {
+    echo 'App version does not match VERSION.' >&2; return 1;
+  }
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" == "$BUILD_NUMBER" ]] || {
+    echo 'App build does not match BUILD_NUMBER.' >&2; return 1;
+  }
+  [[ -s "$app/Contents/Resources/Showndy.icns" && -s "$app/Contents/Resources/devops-wizards.svg" ]] || {
+    echo 'Required bundled resources are missing.' >&2; return 1;
+  }
   # macOS may recreate protected provenance on extraction; all other xattrs
   # must be absent, and no xattrs (including provenance) are archived below.
-  [[ -z "$(xattr -r "$app" | sed '/: com\.apple\.provenance$/d')" ]]
-  xcrun lipo "$app/Contents/MacOS/Showndy" -verify_arch arm64 x86_64
-  codesign --verify --deep --strict --verbose=2 "$app"
+  attributes="$(xattr -r "$app" | sed '/: com\.apple\.provenance$/d')" || return 1
+  [[ -z "$attributes" ]] || { echo 'Unexpected app extended attributes.' >&2; return 1; }
+  xcrun lipo "$app/Contents/MacOS/Showndy" -verify_arch arm64 x86_64 || return 1
+  codesign --verify --deep --strict --verbose=2 "$app" || return 1
 }
-verify_app "$APP"
+verify_app "$APP" || exit 1
 
 # ZIP the complete bundle, including _CodeSignature. Never zip the bare binary
 # or use the Actions artifact service directly on the .app directory.
@@ -40,7 +49,7 @@ if /usr/bin/grep -E '(^|/)__MACOSX(/|$)|(^|/)\._' "$WORK/zip-entries.txt" > /dev
 fi
 mkdir "$WORK/extracted"
 ditto -x -k --noextattr --noqtn "$WORK/$ASSET" "$WORK/extracted"
-verify_app "$WORK/extracted/Showndy.app"
+verify_app "$WORK/extracted/Showndy.app" || exit 1
 diff -qr "$APP" "$WORK/extracted/Showndy.app"
 (
   cd "$WORK"
